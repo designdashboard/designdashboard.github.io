@@ -6,6 +6,7 @@
 <title>Label Design Dashboard</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <style>
 :root{--bg:#f4f5f7;--panel:#fff;--ink:#1b2130;--muted:#6b7280;--line:#e4e7ec;--brand:#0f766e;--brand-2:#0d5f59;--brand-soft:#e6f4f2;
 --ok:#15803d;--ok-soft:#e8f6ed;--warn:#b45309;--warn-soft:#fdf3e2;--bad:#b91c1c;--bad-soft:#fdecec;--side:#111827;--r:10px}
@@ -266,7 +267,7 @@ function renderMain() {
    <div class="ph"><div><h1>${esc(p.name)}</h1>${p.description ? `<p>${esc(p.description)}</p>` : ''}</div>
      <div class="actions">
        ${ed ? '<button class="primary" data-act="uploadModal">⬆ Upload design</button>' : ''}
-       <button data-act="downloadModal" ${ds.length ? '' : 'disabled'}>⬇ Download PDF</button>
+       <button class="primary" data-act="downloadModal" ${ds.length ? '' : 'disabled'}>🖨 Send to printer</button>
        ${p.sheetUrl ? `<button data-act="openUrl" data-url="${esc(p.sheetUrl)}">▦ Project Sheet</button>` : ''}
        ${p.folderUrl ? `<button data-act="openUrl" data-url="${esc(p.folderUrl)}">📁 Drive folder</button>` : ''}
        ${isAdmin() ? '<button data-act="projectModal" data-id="' + p.id + '">Edit</button><button class="danger" data-act="deleteProject">Delete</button>' : ''}
@@ -316,7 +317,7 @@ function renderGrid() {
   const g = $('#grid'); if (!g) return;
   const list = filteredDesigns(), ed = canEdit(S.project);
   for (const id of [...S.sel]) if (!S.db.designs.some(d => d.id === id && d.projectId === S.project)) S.sel.delete(id);
-  $('#selbar').innerHTML = list.length ? `<label class="chk"><input type="checkbox" data-act="pickAll" ${list.every(d => S.sel.has(d.id)) ? 'checked' : ''}> Select all shown</label><span>${S.sel.size} selected</span>${S.sel.size ? '<button data-act="downloadModal">⬇ Download selected as PDF</button><button class="ghost" data-act="clearSel">Clear</button>' : ''}` : '';
+  $('#selbar').innerHTML = list.length ? `<label class="chk"><input type="checkbox" data-act="pickAll" ${list.every(d => S.sel.has(d.id)) ? 'checked' : ''}> Select all shown</label><span>${S.sel.size} selected</span>${S.sel.size ? '<button class="primary" data-act="downloadModal">🖨 Send selected to printer</button><button class="ghost" data-act="clearSel">Clear</button>' : ''}` : '';
   if (!list.length) {
     const none = !designsOf(S.project).length;
     g.innerHTML = `<div class="empty">${none ? (productsOf(S.project).length ? 'No designs yet.' + (ed ? '<br><br><button class="primary" data-act="uploadModal">⬆ Upload the first design</button>' : '') : 'Add your products and their label sizes first, then upload designs.' + (ed ? '<br><br><button class="primary" data-act="productModal">+ Add product</button>' : '')) : 'No designs match these filters.'}</div>`;
@@ -513,13 +514,13 @@ const ACT = {
   dlOrig: async el => {
     const d = S.db.designs.find(x => x.id === el.dataset.id);
     const t = progressToast(`Downloading ${d.fileName}…`);
-    try { const bytes = await fetchDesign(d, p => t.set(p)); saveBytes(bytes, d.fileName, d.mimeType); t.done('Downloaded'); }
+    try { const bytes = await fetchDesign(d, p => t.set(p)); saveBytes(bytes, printName(d, new Set()), d.mimeType); t.done('Downloaded'); }
     catch (er) { t.fail(er.message); }
   },
   dlOne: async el => {
     const d = S.db.designs.find(x => x.id === el.dataset.id);
     const t = progressToast('Building PDF…');
-    try { const bytes = await buildPdf([d], { spec: true }, (m, p) => t.set(p)); saveBytes(bytes, pdfName([d]), 'application/pdf'); t.done('PDF ready'); }
+    try { const bytes = await buildPdf([d], { spec: false }, (m, p) => t.set(p)); saveBytes(bytes, pdfName([d]), 'application/pdf'); t.done('PDF ready'); }
     catch (er) { t.fail(er.message); }
   },
   downloadModal: () => openDownload(),
@@ -894,21 +895,53 @@ function progressToast(msg) {
   return { set: p => { if (p != null) el.textContent = msg + ' ' + Math.round(p * 100) + '%'; }, done: m => { el.textContent = m; setTimeout(() => el.remove(), 2500); }, fail: m => { el.className = 'bad'; el.textContent = m; setTimeout(() => el.remove(), 6000); } };
 }
 
+function printName(d, used) {
+  const clean = x => String(x ?? '').replace(/[^\p{L}\p{N} ._-]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  const lam = [d.laminate, d.finish].filter(Boolean).join(' ');
+  let base = [`${clean(prodName(d))} ${clean(d.weight)}`.trim(), `${r2(d.widthMm)}x${r2(d.heightMm)}mm`, clean(lam), `v${d.version}`].filter(Boolean).join(' - ');
+  const ext = EXT(d.fileName) || 'pdf'; let name = `${base}.${ext}`, n = 2;
+  while (used.has(name.toLowerCase())) name = `${base} (${n++}).${ext}`;
+  used.add(name.toLowerCase()); return name;
+}
+
+/* Printer pack: a ZIP with the ORIGINAL uploaded files, byte-for-byte (same size, same quality),
+   renamed so the printer sees product, weight, size in mm and lamination, plus an optional spec sheet. */
+async function buildPrinterZip(list, opt, prog) {
+  if (!window.JSZip) throw new Error('ZIP library did not load — check your internet and refresh the page.');
+  const zip = new JSZip(), used = new Set(), names = {};
+  for (let i = 0; i < list.length; i++) {
+    const d = list[i];
+    prog(`Downloading ${i + 1} of ${list.length}: ${d.fileName}`, i / list.length);
+    const bytes = await fetchDesign(d, p => prog(null, (i + p * 0.9) / list.length));
+    if (d.size && bytes.length !== +d.size) throw new Error(`${d.fileName} did not download completely (${bytes.length} of ${d.size} bytes). Please try again.`);
+    names[d.id] = printName(d, used);
+    zip.file(names[d.id], bytes, { binary: true, compression: 'STORE' });
+  }
+  if (opt.spec) {
+    prog('Writing spec sheet…', 0.97);
+    zip.file('00 Spec sheet - sizes and colours.pdf', await buildPdf(list, { spec: true, specOnly: true, names }, () => {}), { compression: 'STORE' });
+  }
+  prog('Making ZIP…', 0.99);
+  return zip.generateAsync({ type: 'uint8array', compression: 'STORE' });
+}
+
 function openDownload() {
   const all = designsOf(S.project), filt = filteredDesigns(), sel = all.filter(d => S.sel.has(d.id));
-  openModal(`<h2>Download designs as PDF</h2>
-    <p class="muted">Every design goes on its own page at the exact label size in mm (with bleed when the file has it).</p>
+  openModal(`<h2>Send to printer</h2>
     <label class="radio"><input type="radio" name="dl" value="sel" ${sel.length ? 'checked' : 'disabled'}> Selected designs (${sel.length})</label><br>
     <label class="radio"><input type="radio" name="dl" value="filt" ${sel.length ? '' : 'checked'}> Designs shown with current filters (${filt.length})</label><br>
     <label class="radio"><input type="radio" name="dl" value="all"> All designs in this project (${all.length})</label>
+    <h3>Format</h3>
+    <label class="radio"><input type="radio" name="fmt" value="zip" checked> <b>Original files (ZIP) — recommended</b><br><span class="muted">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Exactly the files you uploaded: same size and same quality. Each file is named with product, weight, size in mm and lamination.</span></label><br>
+    <label class="radio"><input type="radio" name="fmt" value="pdf"> One combined PDF<br><span class="muted">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;One page per label. Labels that passed the size check are copied as they are, not resized.</span></label>
     <h3>Options</h3>
-    <label class="chk"><input type="checkbox" id="dl-spec" checked> Add a spec sheet first — product, weight, label size, lamination and colour codes</label><br>
-    <label class="chk"><input type="checkbox" id="dl-latest"> Only the latest version of each product + weight</label>
+    <label class="chk"><input type="checkbox" id="dl-spec"> Include a spec sheet (A4) — product, weight, size, lamination, colour codes. In the ZIP it's a separate file; in the PDF it goes on the last page.</label><br>
+    <label class="chk"><input type="checkbox" id="dl-latest" checked> Only the latest version of each product + weight</label>
     <div id="dl-pw" class="hidden"><div class="prog"><div id="dl-bar"></div></div><div class="progtxt" id="dl-txt"></div></div>
     <div class="err" id="dl-err"></div>
-    <div class="mf"><button data-act="close" id="dl-cancel">Cancel</button><button class="primary" id="dl-go">Build PDF</button></div>`);
+    <div class="mf"><button data-act="close" id="dl-cancel">Cancel</button><button class="primary" id="dl-go">Download</button></div>`);
   $('#dl-go').onclick = async () => {
-    const scope = ($('input[name=dl]:checked') || {}).value;
+    const scope = ($('input[name=dl]:checked') || {}).value, fmt = ($('input[name=fmt]:checked') || {}).value;
     let list = scope === 'sel' ? sel : scope === 'all' ? all : filt;
     if ($('#dl-latest').checked) {
       const best = {}; list.forEach(d => { const k = d.productId + '|' + d.variantId; if (!best[k] || best[k].version < d.version) best[k] = d; }); list = Object.values(best);
@@ -916,10 +949,17 @@ function openDownload() {
     list = list.slice().sort((a, b) => prodName(a).localeCompare(prodName(b)) || String(a.weight).localeCompare(String(b.weight), undefined, { numeric: true }) || a.version - b.version);
     if (!list.length) { $('#dl-err').textContent = 'No designs to download.'; return; }
     S.busy = true; $('#dl-go').disabled = $('#dl-cancel').disabled = true; $('#dl-pw').classList.remove('hidden');
+    const prog = (m, p) => { if (m) $('#dl-txt').textContent = m; if (p != null) $('#dl-bar').style.width = Math.round(p * 100) + '%'; };
     try {
-      const bytes = await buildPdf(list, { spec: $('#dl-spec').checked }, (m, p) => { if (m) $('#dl-txt').textContent = m; if (p != null) $('#dl-bar').style.width = Math.round(p * 100) + '%'; });
-      saveBytes(bytes, pdfName(list), 'application/pdf');
-      S.busy = false; closeModal(); toast(`PDF ready — ${list.length} design${list.length > 1 ? 's' : ''}`);
+      const spec = $('#dl-spec').checked;
+      if (fmt === 'zip') {
+        const bytes = await buildPrinterZip(list, { spec }, prog);
+        saveBytes(bytes, pdfName(list).replace(/\.pdf$/, '') + ' - for printer.zip', 'application/zip');
+      } else {
+        const bytes = await buildPdf(list, { spec }, prog);
+        saveBytes(bytes, pdfName(list), 'application/pdf');
+      }
+      S.busy = false; closeModal(); toast(`${fmt === 'zip' ? 'ZIP' : 'PDF'} ready — ${list.length} design${list.length > 1 ? 's' : ''}`);
     } catch (e) { S.busy = false; $('#dl-go').disabled = $('#dl-cancel').disabled = false; $('#dl-err').textContent = e.message; }
   };
 }
@@ -948,6 +988,11 @@ async function addDesignPage(out, d, bytes) {
   let page;
   if (ext === 'pdf' || ext === 'ai') {
     let src; try { src = await PDFDocument.load(bytes, { ignoreEncryption: true }); } catch (e) { return { note: 'Not embedded (file is not PDF-compatible) — download the original' }; }
+    if (c.status === 'pass' && !rot) {
+      // Size already correct: copy the original page untouched (no resizing, full quality).
+      const [cp] = await out.copyPages(src, [0]); out.addPage(cp);
+      return { pageIndex: out.getPageCount() - 1 };
+    }
     const sp = src.getPage(0), b = c.box === 'MediaBox' ? sp.getMediaBox() : sp.getTrimBox();
     const emb = await out.embedPage(sp, { left: b.x, bottom: b.y, right: b.x + b.width, top: b.y + b.height });
     page = out.addPage([pw, ph]);
@@ -971,7 +1016,8 @@ async function buildPdf(list, opt, prog) {
   const out = await PDFDocument.create();
   out.setTitle(winAnsi(pdfName(list).replace(/\.pdf$/, ''))); out.setCreator('Label Design Dashboard'); out.setProducer('Label Design Dashboard');
   const rows = [];
-  for (let i = 0; i < list.length; i++) {
+  if (opt.specOnly) list.forEach(d => rows.push({ d, note: 'file in ZIP: ' + ((opt.names || {})[d.id] || d.fileName) }));
+  else for (let i = 0; i < list.length; i++) {
     const d = list[i];
     prog(`Downloading ${i + 1} of ${list.length}: ${d.fileName}`, i / list.length);
     const bytes = await fetchDesign(d, p => prog(null, (i + p * 0.85) / list.length));
@@ -986,14 +1032,14 @@ async function buildPdf(list, opt, prog) {
     const rowH = r => Math.max(96, 20 + 13 * 5 + 15 * Math.max(0, (r.d.colors || []).length) + (r.d.notes ? 13 : 0) + (r.d.barcode ? 13 : 0) + 10);
     const pages = [[]]; let y = H - M - 60;
     rows.forEach(r => { const h = rowH(r); if (y - h < M + 20 && pages[pages.length - 1].length) { pages.push([]); y = H - M - 30; } pages[pages.length - 1].push(r); y -= h; });
-    const nSpec = pages.length, thumbs = {};
+    const thumbs = {};
     for (const r of rows) { const th = S.thumbs[r.d.id]; if (th && th.startsWith('data:image/jpeg')) { try { thumbs[r.d.id] = await out.embedJpg(b64ToU8(th.split(',')[1])); } catch (e) {} } }
     const T = (pg, s, x, yy, size = 9.5, f = font, color = ink) => pg.drawText(winAnsi(s), { x, y: yy, size, font: f, color });
     pages.forEach((prs, pi) => {
-      const pg = out.insertPage(pi, [W, H]); let yy = H - M;
+      const pg = out.addPage([W, H]); let yy = H - M;
       if (pi === 0) {
         T(pg, 'Label Design Spec Sheet', M, yy - 18, 18, bold);
-        T(pg, `${P().name}  -  ${new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })}  -  ${rows.length} design${rows.length > 1 ? 's' : ''}  -  sizes in mm, artwork pages at exact label size`, M, yy - 36, 9.5, font, grey);
+        T(pg, `${P().name}  -  ${new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })}  -  ${rows.length} design${rows.length > 1 ? 's' : ''}  -  sizes in mm`, M, yy - 36, 9.5, font, grey);
         yy -= 60;
       } else { T(pg, 'Label Design Spec Sheet (continued)', M, yy - 12, 11, bold, grey); yy -= 30; }
       prs.forEach(r => {
@@ -1009,7 +1055,7 @@ async function buildPdf(list, opt, prog) {
         T(pg, `Lamination: ${d.laminate}${d.finish ? ' - ' + d.finish : ''}`, x, ty); ty -= 13;
         const st = { pass: 'Exact size', warn: 'Check size', fail: 'Wrong size' + (d.check && d.check.overridden ? ' (uploaded with override)' : ''), unchecked: 'Not checked' }[(d.check && d.check.status) || 'unchecked'];
         T(pg, `Size check: ${st}`, x, ty); ty -= 13;
-        T(pg, `File: ${d.fileName}  -  ${r.pageIndex != null ? 'artwork on page ' + (r.pageIndex + nSpec + 1) : r.note}`, x, ty, 9, font, grey); ty -= 13;
+        T(pg, `File: ${d.fileName}  -  ${r.pageIndex != null ? 'artwork on page ' + (r.pageIndex + 1) : r.note}`, x, ty, 9, font, grey); ty -= 13;
         if (d.notes) { T(pg, 'Notes: ' + d.notes.replace(/\s+/g, ' ').slice(0, 110), x, ty, 9, font, grey); ty -= 13; }
         if ((d.colors || []).length) {
           T(pg, 'Colour codes:', x, ty, 9.5, bold); ty -= 14;
@@ -1022,7 +1068,7 @@ async function buildPdf(list, opt, prog) {
         }
         yy -= h;
       });
-      T(pg, `Page ${pi + 1} of ${out.getPageCount()}`, W - M - 60, M - 14, 8, font, grey);
+      T(pg, `Spec sheet ${pi + 1} of ${pages.length}`, W - M - 80, M - 14, 8, font, grey);
     });
   }
   prog('Saving PDF…', 1);
